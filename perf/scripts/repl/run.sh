@@ -18,9 +18,10 @@
 # Each step is recorded in state.json, and a rerun skips completed steps.
 #
 # Settings (environment): SITE_RTT_MS (12), PR_HOLD (4h), BOTH_HOLD (15m), DR_HOLD (10m), FINAL_WAIT (10m),
-# BASELINE (10m), SETTLE (5m), PROBE_EVERY (1h), CATCHUP_MAX (4h),
+# BASELINE (10m), SETTLE (5m), PROBE_EVERY (1h), CATCHUP_MAX (12h),
 # KV_RATE (50), DAY_KEYS (50000), SIGN_RATE (350), SEC_KV_RATE (2),
-# LOGIN_RATE (2), RENEW_RATE (5).
+# LOGIN_RATE (2), RENEW_RATE (5), LOAD_HOLD (PR_HOLD + 24h: how long k6 runs;
+# the load is stopped at verify, so it only needs to outlast the cuts).
 PLAN=${2:-repl-1}
 export PLAN
 . /opt/perf/scripts/repl/lib.sh
@@ -35,7 +36,11 @@ FINAL_WAIT=${FINAL_WAIT:-10m}
 BASELINE=${BASELINE:-10m}
 SETTLE=${SETTLE:-5m}
 PROBE_EVERY=${PROBE_EVERY:-1h}
-CATCHUP_MAX=${CATCHUP_MAX:-4h}
+CATCHUP_MAX=${CATCHUP_MAX:-12h}
+# k6 runs for LOAD_HOLD and nothing restarts it mid-cut, so it has to outlast
+# the PR hold plus everything before and after it (setup to verify).
+LOAD_HOLD=${LOAD_HOLD:-$(($(to_secs "$PR_HOLD") + 86400))s}
+export LOAD_HOLD
 LOAD_VARS="KV_RATE DAY_KEYS SIGN_RATE SEC_KV_RATE LOGIN_RATE RENEW_RATE LOAD_HOLD"
 RUN_VARS="SITE_RTT_MS PR_HOLD BOTH_HOLD DR_HOLD FINAL_WAIT BASELINE SETTLE PROBE_EVERY CATCHUP_MAX MANIFEST_NEW MANIFEST_UPDATE MANIFEST_DELETE $LOAD_VARS"
 
@@ -165,6 +170,7 @@ s_pr_cut() {
   "$R/checks.sh" revoke pr-sec cut pr-cut-0 fail
   "$R/checks.sh" marker-write
   "$R/checks.sh" marker-read pr-cut-0
+  "$R/checks.sh" tokens tokens-pr-cut-0
   python3 "$R/verify.py" manifest-apply
   hold=$(to_secs "$PR_HOLD")
   every=$(to_secs "$PROBE_EVERY")
@@ -178,6 +184,9 @@ s_pr_cut() {
       "$R/checks.sh" opsb "pr-cut-$n"
       "$R/checks.sh" marker-write
       "$R/checks.sh" marker-read "pr-cut-$n"
+      # The load and admin tokens have a 24-hour period: renewed every probe,
+      # so a PR_HOLD past 24 h keeps its load and probes.
+      "$R/checks.sh" tokens "tokens-pr-cut-$n"
       next=$((next + every))
     fi
   done

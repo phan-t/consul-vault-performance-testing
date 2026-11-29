@@ -1484,6 +1484,15 @@ and a rerun skips the steps already done.
    identity entities and a group. The buffer overflows within minutes at any
    realistic rate, so the PR secondary has to catch up by Merkle diff and
    sync when the link returns.
+
+   **A hold past 24 hours** (for example `PR_HOLD=96h`; use hours, since the
+   runner doesn't read `d`): the load and admin tokens have a 24-hour period, so each
+   probe also renews them (`checks.sh tokens`, labels `tokens-pr-cut-<n>`).
+   k6 runs for `LOAD_HOLD`, which defaults to `PR_HOLD` plus 24 hours. The
+   renewal load logs in again when a token reaches the role's 24-hour
+   `token_max_ttl`. The stored leafs for the revocation test last 168 hours,
+   so keep `PR_HOLD` under about 6 days. Check `tokens-pr-cut-1` in
+   `probes.jsonl` (about an hour into the cut) before leaving the run.
 7. **Verify,** once `pr-sec` is streaming again. The load stops first, and the
    WAL indexes and Merkle roots are read 15 seconds later:
    - The PR secondary's `last_remote_wal` matches the primary's

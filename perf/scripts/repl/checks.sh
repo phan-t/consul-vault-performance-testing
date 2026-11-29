@@ -18,6 +18,9 @@
 #   checks.sh opsb <label> [fail|ok] the three OPS-B logins on the PR secondary;
 #                                   the last two should fail during a PR cut
 #   checks.sh marker-write | marker-read <label>   stale data, shown directly
+#   checks.sh tokens <label>        renew the periodic load tokens and the PR
+#                                   secondary's admin token (24-hour period), so
+#                                   a PR hold past 24 h keeps its load and probes
 . /opt/perf/scripts/repl/lib.sh
 
 PROBES="$RES/probes.jsonl"
@@ -68,7 +71,10 @@ probe)
 revoke-setup)
   for n in control cut; do
     [ -s "$STATE_DIR/revoke-$n" ] && continue
-    serial=$(v primary write -format=json pki_perf/issue/leaf-store common_name="revoke-$n" ttl=24h | jq -er .data.serial_number)
+    # 168h (the leaf-store role's max): the "cut" leaf is revoked after the PR
+    # hold, and Vault doesn't put an expired certificate on the CRL. So a
+    # PR_HOLD needs to stay under about 6 days.
+    serial=$(v primary write -format=json pki_perf/issue/leaf-store common_name="revoke-$n" ttl=168h | jq -er .data.serial_number)
     [ -n "$serial" ] || die "revoke-setup: no serial for $n"
     echo "$serial" > "$STATE_DIR/revoke-$n.tmp" && mv "$STATE_DIR/revoke-$n.tmp" "$STATE_DIR/revoke-$n"
     event revoke_setup leaf "$n" serial "$(cat "$STATE_DIR/revoke-$n")"
@@ -105,6 +111,14 @@ opsb)
   record "$label" pr-sec opsb_existing_entity_unlimited ok "$(TOKEN_OVERRIDE=none api pr-sec POST auth/approle/login "$(approle consul-sim)")"
   record "$label" pr-sec opsb_first_login_new_entity "$w" "$(TOKEN_OVERRIDE=none api pr-sec POST auth/approle/login "$(approle first-login)")"
   record "$label" pr-sec opsb_limited_use_secret_id "$w" "$(TOKEN_OVERRIDE=none api pr-sec POST auth/approle/login "$(approle limited-use)")"
+  ;;
+tokens)
+  label=${2:?label}
+  for c in primary pr-sec; do
+    record "$label" "$c" renew_load_token ok \
+      "$(TOKEN_OVERRIDE=$(cat "$STATE_DIR/load-token-$c") api "$c" POST auth/token/renew-self '{}')"
+  done
+  record "$label" pr-sec renew_admin_token ok "$(api pr-sec POST auth/token/renew-self '{}')"
   ;;
 marker-write)
   val="$(now)"

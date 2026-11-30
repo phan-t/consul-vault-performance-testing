@@ -19,7 +19,7 @@
 # load sized from DBS's figures:
 #   KV_RATE=40 DAY_KEYS=120000 scripts/run-repl.sh start repl-1
 # (SITE_RTT_MS, PR_HOLD, BOTH_HOLD, DR_HOLD, FINAL_WAIT, BASELINE, SETTLE, PROBE_EVERY, CATCHUP_MAX,
-#  KV_RATE, DAY_KEYS, SIGN_RATE, SEC_KV_RATE, LOGIN_RATE, RENEW_RATE,
+#  KV_RATE, DAY_KEYS, SIGN_RATE, SEC_KV_RATE, LOGIN_RATE, RENEW_RATE, LOAD_HOLD,
 #  MANIFEST_NEW, MANIFEST_UPDATE, MANIFEST_DELETE; see perf/scripts/repl/run.sh.)
 #
 # The workspace needs the same AWS credential variables as the main one.
@@ -79,7 +79,7 @@ on_loadgen0() {
 run_env() {
   local v out=""
   for v in SITE_RTT_MS PR_HOLD BOTH_HOLD DR_HOLD FINAL_WAIT BASELINE SETTLE PROBE_EVERY CATCHUP_MAX KV_RATE DAY_KEYS SIGN_RATE SEC_KV_RATE \
-    LOGIN_RATE RENEW_RATE MANIFEST_NEW MANIFEST_UPDATE MANIFEST_DELETE; do
+    LOGIN_RATE RENEW_RATE LOAD_HOLD MANIFEST_NEW MANIFEST_UPDATE MANIFEST_DELETE; do
     [ -n "${!v:-}" ] && out+="$v='${!v}' "
   done
   printf '%s' "$out"

@@ -145,10 +145,11 @@ catch_up() { # catch_up <cluster> <dr|performance> <its primary> <label>
 
 # pr-sec's catch-up with the diagnostics for issue #32 (503s during Merkle diff
 # and sync): probes to each node directly, the active node's goroutines 15 s
-# into each Merkle phase and once after, and the audit log's errors before
-# they rotate away.
+# into each Merkle phase and once after, and each node's audit errors (before
+# they rotate away) and Vault log.
 catch_up_pr_sec() { # catch_up_pr_sec <label>
-  local stop="$STATE_DIR/diag-stop-$1" pids
+  local stop="$STATE_DIR/diag-stop-$1" pids since
+  since=$(($(now_s) - 120))
   rm -f "$stop"
   "$R/checks.sh" node-probes pr-sec "$1" "$stop" &
   pids=$!
@@ -159,7 +160,7 @@ catch_up_pr_sec() { # catch_up_pr_sec <label>
   touch "$stop"
   wait $pids || true
   "$R/checks.sh" dump pr-sec "$1-after" || true
-  "$R/checks.sh" audit-errors pr-sec "$1" || true
+  "$R/checks.sh" node-logs pr-sec "$1" "$since" || true
 }
 
 s_both_cut() {

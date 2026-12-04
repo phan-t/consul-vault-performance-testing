@@ -23,15 +23,23 @@ export const commonOptions = {
 // only the "W " lines) and is JSON:
 //   ts, vu, name, status, error, error_code, ms (total), waiting_ms,
 //   conn ("reused" when no connect or TLS handshake was needed: the request
-//   went out on a keep-alive connection), remote (the NLB address it went
+//   went out on a keep-alive connection; "dial-failed" when it never
+//   connected: k6 dial error codes 1200-1209; a reset is 1210 and up), remote (the NLB address it went
 //   to), body (first 300 characters).
 // Capped at FAIL_LOG_PER_MIN (default 3) lines per VU, minute, request name,
-// status and error code, so a load that fails for hours (KV writes on pr-sec
-// during a PR cut) doesn't fill the disk. The cap is per VU: k6 VUs share no
-// state.
+// status and error code, and only from the first FAIL_LOG_VUS (default 50)
+// VUs, so a load that fails for hours (KV writes on pr-sec during a PR cut,
+// or signing at MAX_VUS) doesn't fill the disk: at most 50 x 3 lines a
+// minute per kind of failure. k6 VUs share no state, so the cap can't be global.
 const failLogged = {};
+function connKind(res, t) {
+  const code = res.error_code || 0;
+  if (code >= 1200 && code < 1210) return 'dial-failed';
+  return (t.connecting || 0) === 0 && (t.tls_handshaking || 0) === 0 ? 'reused' : 'new';
+}
 export function logFailure(res, name) {
   if (res.status >= 200 && res.status < 300) return;
+  if (exec.vu.idInTest > Number(env('FAIL_LOG_VUS', 50))) return;
   const minute = Math.floor(Date.now() / 60000);
   const key = `${minute} ${name} ${res.status} ${res.error_code || 0}`;
   if ((failLogged[key] || 0) >= Number(env('FAIL_LOG_PER_MIN', 3))) return;
@@ -47,7 +55,7 @@ export function logFailure(res, name) {
     error_code: res.error_code || 0,
     ms: Math.round(t.duration || 0),
     waiting_ms: Math.round(t.waiting || 0),
-    conn: (t.connecting || 0) === 0 && (t.tls_handshaking || 0) === 0 ? 'reused' : 'new',
+    conn: connKind(res, t),
     remote: res.remote_ip ? `${res.remote_ip}:${res.remote_port}` : '',
     body: String(res.body || '').slice(0, 300),
   })}`);

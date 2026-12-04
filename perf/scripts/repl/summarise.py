@@ -254,24 +254,40 @@ def prom(query, at):
 
 def failures_by_step():
     """Failed k6 requests (non-2xx) per step, node, load, request and status,
-    from Prometheus: totals, where the k6.log lines are capped."""
-    rows = []
+    from Prometheus: totals, where the k6.log lines are capped.
+
+    k6's remote write sends a series only when it has samples, so a failure
+    series can start mid-step, and increase() would drop its first sample (or
+    the whole series, with one sample). Instead: each series' last value up to
+    the step's end minus its last value up to the step's start (0 if it had
+    none; the end value alone if k6 restarted and the counter went down)."""
+    start = ev("run_start")
+    if not start:
+        return []
+    t_run = ts(start[0]["ts"])
+
+    def at(t):
+        res = prom(f'last_over_time(k6_http_reqs_total{{status!~"2.."}}[{int(t - t_run) + 600}s])', t)
+        if res is None:
+            return None
+        return {tuple(sorted(r["metric"].items())): float(r["value"][1]) for r in res}
+
+    totals = Counter()
     for s in ev("step_done"):
-        st = [e for e in ev("step_start", step=s["step"])]
+        st = ev("step_start", step=s["step"])
         if not st:
             continue
         t0, t1 = ts(st[-1]["ts"]), ts(s["ts"])
-        if t1 - t0 < 1:
-            continue
-        res = prom(f'sum by (node, load, name, status) (increase(k6_http_reqs_total{{status!~"2.."}}[{int(t1 - t0)}s]))', t1)
-        if res is None:
+        a, b = at(t0), at(t1)
+        if a is None or b is None:
             return None
-        for r in res:
-            n = round(float(r["value"][1]))
-            if n > 0:
-                m = r["metric"]
-                rows.append((s["step"], m.get("node", "?"), m.get("load", "?"), m.get("name", "?"), m.get("status", "?"), n))
-    return rows
+        for k, v in b.items():
+            n = v - a.get(k, 0)
+            if n < 0:
+                n = v
+            m = dict(k)
+            totals[(s["step"], m.get("node", "?"), m.get("load", "?"), m.get("name", "?"), m.get("status", "?"))] += n
+    return [(*k, round(n)) for k, n in totals.items() if round(n) > 0]
 
 
 def failure_lines():
@@ -300,19 +316,35 @@ def node_probe_rows(label):
     return out
 
 
+def catchup_window(label):
+    """(start, end) epoch s of pr-sec's catch-up after the <label> cut, plus 2 min."""
+    end = ev("cut_end", link=label)
+    done = ev("catchup", cluster="pr-sec", label=label)
+    if not end or not done:
+        return None
+    return ts(end[0]["ts"]), ts(done[0]["ts"]) + 120
+
+
 def audit_error_counts():
+    """pr-sec's audit errors during each catch-up (not the cut before it:
+    pr-sec's KV writes fail all through a PR cut, as expected)."""
     c = Counter()
-    for f in sorted(glob.glob(os.path.join(RES, "audit-errors", "*.jsonl.gz"))):
+    for f in sorted(glob.glob(os.path.join(RES, "node-logs", "*-audit-errors.gz"))):
+        label = os.path.basename(f).split("-")[0]
+        win = catchup_window(label)
         try:
             with gzip.open(f, "rt", errors="replace") as fh:
                 for line in fh:
                     try:
                         d = json.loads(line)
-                    except ValueError:
+                        t = ts(d["time"][:19] + "Z")
+                    except (ValueError, KeyError, TypeError):
                         continue
                     if d.get("type") != "response" or not d.get("error"):
                         continue
-                    c[(os.path.basename(f).split("-")[0], (d.get("request") or {}).get("path", "?"), d["error"][:160])] += 1
+                    if win and not win[0] <= t <= win[1]:
+                        continue
+                    c[(label, (d.get("request") or {}).get("path", "?"), d["error"][:160])] += 1
         except (OSError, EOFError):
             continue
     return c
@@ -467,13 +499,21 @@ def main():
             o.append("")
     dumps = ev("dump")
     if dumps:
-        o.append("Goroutine dumps of pr-sec's active node (`dumps/`; SIGUSR2 also wrote them to that node's Vault log):\n")
+        o.append("Goroutine dumps of pr-sec's active node (`dumps/`; SIGUSR2 also wrote them to the node's Vault log, in `node-logs/`). "
+                 "sys/pprof code 0 after 60 s: the node didn't answer.\n")
         for d in dumps:
-            o.append(f"- {d['label']}: node {d.get('node', 'none active')}, sys/pprof {d.get('pprof_code', '?')} in {d.get('pprof_secs', '?')} s")
+            o.append(f"- {d['label']} (state {d.get('state', '?')}): node {d.get('node', 'none found')}, "
+                     f"sys/pprof {d.get('pprof_code', '?')} in {d.get('pprof_secs', '?')} s, SIGUSR2: {d.get('sigusr2') or '**not sent**'}")
+        o.append("")
+    bad_logs = [e for e in ev("node_log") if e.get("ok") != "true"]
+    if bad_logs:
+        o.append("**Node logs not collected:**\n")
+        for e in bad_logs:
+            o.append(f"- {e['label']} {e['node']} {e['file']}: {e.get('result')}")
         o.append("")
     ae = audit_error_counts()
     if ae:
-        o.append("Errors in pr-sec's audit logs (`audit-errors/`), most common first:\n")
+        o.append("Errors in pr-sec's audit logs during each catch-up (`node-logs/`), most common first:\n")
         o.append("| Catch-up | Path | Error | Entries |")
         o.append("|---|---|---|---|")
         for (label, path, err), n in ae.most_common(15):

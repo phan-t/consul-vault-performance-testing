@@ -25,19 +25,22 @@
 # During a PR secondary's catch-up (issue #32: 503s during Merkle diff and sync):
 #   checks.sh node-probes <cluster> <label> <stop file>
 #       every NODE_PROBE_EVERY (5 s) until the stop file exists, on each node
-#       directly (not through the NLB): its role (sys/health), then an AppRole
-#       login, renewal and revoke of that token, a leaf signing and a KV write,
-#       one line each in $RES/node-probes.jsonl with the code and time taken
+#       directly (not through the NLB), with its own loop and a 5 s timeout:
+#       its role (sys/health), then an AppRole login, renewal and revoke of
+#       that token, a leaf signing and a KV write, one line each in
+#       $RES/node-probes.jsonl with the code and time taken
 #   checks.sh dump <cluster> <label>
 #       the active node's goroutines (sys/pprof/goroutine?debug=2, 60 s limit)
 #       to $RES/dumps/, and SIGUSR2 to its Vault, which writes them to the
-#       Vault log too (in case the API call itself hangs)
+#       Vault log too (in case the API call hangs). If no node answers as
+#       active: the node the probes last saw as active, else every node.
 #   checks.sh dumps-during <cluster> <label> <stop file>
 #       a dump 15 s into each Merkle diff and Merkle sync, until the stop file exists
-#   checks.sh audit-errors <cluster> <label>
-#       every audit entry with an error, from each node's audit.log and its
-#       rotated copies, gzipped to $RES/audit-errors/ (the files rotate fast
-#       under load, so this runs straight after catch-up)
+#   checks.sh node-logs <cluster> <label> <since epoch s>
+#       from each node, to $RES/node-logs/: the audit entries with an error
+#       (audit.log and its rotated copies, which rotate within about 30 min
+#       under load, so this runs straight after catch-up), and the Vault log
+#       since <since>, which has the SIGUSR2 dumps
 . /opt/perf/scripts/repl/lib.sh
 
 PROBES="$RES/probes.jsonl"
@@ -107,19 +110,61 @@ node_probe() { # node_probe <cluster> <label> <ip>: one round on one node
 }
 
 dump() { # dump <cluster> <label>
-  local c=$1 label=$2 ip id d res fqdn
+  local c=$1 label=$2 d ip ips="" st stamp fqdn
   d="$RES/dumps"
   mkdir -p "$d"
-  for ip in $(node_ips "$c"); do [ "$(node_role "$c" "$ip")" = active ] && break; ip=; done
-  if [ -z "$ip" ]; then event dump cluster "$c" label "$label" active none; return 0; fi
+  st=$(repl_state "$c" performance 2>/dev/null || echo unknown)
+  stamp=$(date -u +%H%M%S)
   fqdn=$(cl "$c" fqdn)
-  # A hang here (code 000 after 60 s) is itself a result: the active node isn't completing requests.
-  res=$(curl -s --max-time 60 --cacert "$VAULT_CACERT" --resolve "$fqdn:8200:$ip" -H "X-Vault-Token: $(token "$c")" \
-    -w '%{http_code} %{time_total}' -o "$d/$label-$ip-goroutine.txt" "https://$fqdn:8200/v1/sys/pprof/goroutine?debug=2" || true)
-  id=$(nodes "$c" | awk -v ip="$ip" '$2 == ip {print $1}')
-  ssm_run "$(cl "$c" region)" 30 'kill -USR2 "$(pidof vault)" && echo sent' "$id" >/dev/null || true
-  event dump cluster "$c" label "$label" node "$ip" pprof_code "${res%% *}" pprof_secs "${res#* }" sigusr2 sent
-  log "dump $label: $c active $ip, pprof ${res%% *}"
+  for ip in $(node_ips "$c"); do [ "$(node_role "$c" "$ip")" = active ] && { ips=$ip; break; }; done
+  # sys/health can hang on a stuck active node too: then the node the probes
+  # last saw as active, and failing that, every node.
+  if [ -z "$ips" ] && [ -s "$NODE_PROBES" ]; then
+    ips=$(tail -n 1000 "$NODE_PROBES" | jq -r --arg c "$c" 'select(.cluster == $c and .role == "active") | .node' | tail -1)
+  fi
+  [ -n "$ips" ] || ips=$(node_ips "$c")
+  for ip in $ips; do
+    (
+      # A hang (code 000 after 60 s) is itself a result: the node isn't completing requests.
+      res=$(curl -s --max-time 60 --cacert "$VAULT_CACERT" --resolve "$fqdn:8200:$ip" -H "X-Vault-Token: $(token "$c")" \
+        -w '%{http_code} %{time_total}' -o "$d/$label-$stamp-$ip-goroutine.txt" "https://$fqdn:8200/v1/sys/pprof/goroutine?debug=2" || true)
+      id=$(nodes "$c" | awk -v ip="$ip" '$2 == ip {print $1}')
+      sig=$(ssm_run "$(cl "$c" region)" 30 'kill -USR2 "$(pidof vault)" && echo sent' "$id" | sed -E 's/^i-[0-9a-f]+ //' || true)
+      event dump cluster "$c" label "$label" state "$st" node "$ip" pprof_code "${res%% *}" pprof_secs "${res#* }" sigusr2 "$sig"
+      log "dump $label: $c $ip ($st), pprof ${res%% *}, SIGUSR2 $sig"
+    ) &
+  done
+  wait
+}
+
+# presign <key>: a presigned S3 PUT URL from this load generator's role (the
+# Vault nodes have no S3 access). SigV4 on the regional endpoint: a new
+# bucket answers the global endpoint with a redirect for a while.
+presign() {
+  python3 -c '
+import sys, boto3
+from botocore.config import Config
+r, b, k = sys.argv[1:4]
+s3 = boto3.client("s3", region_name=r, endpoint_url=f"https://s3.{r}.amazonaws.com", config=Config(signature_version="s3v4"))
+print(s3.generate_presigned_url("put_object", Params={"Bucket": b, "Key": k}, ExpiresIn=3600))' \
+    "$PERF_BUCKET_REGION" "$PERF_BUCKET" "$1"
+}
+
+# node_file <cluster> <id> <ip> <label> <name> <shell producing the content on the node>
+# Gzips the output on the node, PUTs it to S3, and copies it into $RES/node-logs/.
+node_file() {
+  local c=$1 id=$2 ip=$3 label=$4 name=$5 cmd=$6 key f url out ok=false
+  f="$label-$c-$ip-$name.gz"
+  key="results/$(basename "$RES")/node-logs/$f"
+  if url=$(presign "$key"); then
+    out=$(ssm_run "$(cl "$c" region)" 900 "($cmd) | gzip > /tmp/perf-$name.gz; echo \$(stat -c %s /tmp/perf-$name.gz) bytes, PUT \$(curl -s -o /dev/null -w '%{http_code}' -T /tmp/perf-$name.gz '$url'); rm -f /tmp/perf-$name.gz" "$id" |
+      sed -E 's/^i-[0-9a-f]+ //')
+    aws s3 cp --only-show-errors --region "$PERF_BUCKET_REGION" "s3://$PERF_BUCKET/$key" "$RES/node-logs/$f" && ok=true
+  else
+    out="no presigned URL (boto3 missing?)"
+  fi
+  event node_log cluster "$c" label "$label" node "$ip" file "$name" ok "$ok" result "$out"
+  $ok || log "node-logs: $f not collected: $out"
 }
 
 case "${1:-}" in
@@ -127,13 +172,19 @@ node-probes)
   c=${2:?cluster}
   label=${3:?label}
   stop=${4:?stop file}
+  # Short timeouts, and a loop per node, so a stuck node doesn't slow the others' probes.
+  export API_TIMEOUT=${NODE_PROBE_TIMEOUT:-5}
   ips=$(node_ips "$c")
   event node_probes_start cluster "$c" label "$label" nodes "$ips"
-  until [ -e "$stop" ]; do
-    for ip in $ips; do node_probe "$c" "$label" "$ip" & done
-    wait
-    sleep "$(to_secs "${NODE_PROBE_EVERY:-5s}")"
+  for ip in $ips; do
+    (
+      until [ -e "$stop" ]; do
+        node_probe "$c" "$label" "$ip" || true
+        sleep "$(to_secs "${NODE_PROBE_EVERY:-5s}")"
+      done
+    ) &
   done
+  wait
   event node_probes_stop cluster "$c" label "$label"
   ;;
 dump)
@@ -154,23 +205,18 @@ dumps-during)
     sleep 2
   done
   ;;
-audit-errors)
+node-logs)
   c=${2:?cluster}
   label=${3:?label}
-  key="results/$(basename "$RES")/audit-errors"
-  mkdir -p "$RES/audit-errors"
+  since=${4:?since (epoch s)}
+  mkdir -p "$RES/node-logs"
   while read -r id ip; do
-    (
-      f="$label-$c-$ip.jsonl.gz"
-      # The Vault nodes have no S3 access: a presigned PUT from this load generator's role.
-      url=$(python3 -c 'import boto3,sys; print(boto3.client("s3", region_name=sys.argv[1]).generate_presigned_url("put_object", Params={"Bucket": sys.argv[2], "Key": sys.argv[3]}, ExpiresIn=3600))' \
-        "$PERF_BUCKET_REGION" "$PERF_BUCKET" "$key/$f") ||
-        { event audit_errors cluster "$c" label "$label" node "$ip" result "no presigned URL"; exit 0; }
-      out=$(ssm_run "$(cl "$c" region)" 900 "cd /var/log/vault && cat \$(ls -tr audit.log*) | grep -F '\"error\":\"' | gzip > /tmp/audit-errors.gz; \
-        echo \$(stat -c %s /tmp/audit-errors.gz) bytes; curl -sf -T /tmp/audit-errors.gz '$url' && echo uploaded; rm -f /tmp/audit-errors.gz" "$id")
-      aws s3 cp --only-show-errors --region "$PERF_BUCKET_REGION" "s3://$PERF_BUCKET/$key/$f" "$RES/audit-errors/$f" || true
-      event audit_errors cluster "$c" label "$label" node "$ip" result "$(sed -E 's/^i-[0-9a-f]+ //' <<<"$out")"
-    ) &
+    # The audit log's entries with an error (it rotates within about 30 min
+    # under load), and the Vault log since the cut ended, which has the
+    # SIGUSR2 goroutine dumps.
+    node_file "$c" "$id" "$ip" "$label" audit-errors \
+      "cd /var/log/vault && cat \$(ls -tr audit.log*) | grep -F '\"error\":\"'" &
+    node_file "$c" "$id" "$ip" "$label" vault-journal "journalctl -u vault --no-pager --since @$since" &
   done < <(nodes "$c")
   wait
   ;;

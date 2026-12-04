@@ -21,6 +21,23 @@
 #   checks.sh tokens <label>        renew the periodic load tokens and the PR
 #                                   secondary's admin token (24-hour period), so
 #                                   a PR hold past 24 h keeps its load and probes
+#
+# During a PR secondary's catch-up (issue #32: 503s during Merkle diff and sync):
+#   checks.sh node-probes <cluster> <label> <stop file>
+#       every NODE_PROBE_EVERY (5 s) until the stop file exists, on each node
+#       directly (not through the NLB): its role (sys/health), then an AppRole
+#       login, renewal and revoke of that token, a leaf signing and a KV write,
+#       one line each in $RES/node-probes.jsonl with the code and time taken
+#   checks.sh dump <cluster> <label>
+#       the active node's goroutines (sys/pprof/goroutine?debug=2, 60 s limit)
+#       to $RES/dumps/, and SIGUSR2 to its Vault, which writes them to the
+#       Vault log too (in case the API call itself hangs)
+#   checks.sh dumps-during <cluster> <label> <stop file>
+#       a dump 15 s into each Merkle diff and Merkle sync, until the stop file exists
+#   checks.sh audit-errors <cluster> <label>
+#       every audit entry with an error, from each node's audit.log and its
+#       rotated copies, gzipped to $RES/audit-errors/ (the files rotate fast
+#       under load, so this runs straight after catch-up)
 . /opt/perf/scripts/repl/lib.sh
 
 PROBES="$RES/probes.jsonl"
@@ -64,7 +81,99 @@ probe() {
   record "$label" "$c" ca_config_change "$w" "$(api "$c" POST pki_perf/intermediate/generate/internal '{"common_name": "probe", "key_type": "ec", "key_bits": 256}')"
 }
 
+NODE_PROBES="$RES/node-probes.jsonl"
+
+node_record() { # node_record <label> <cluster> <ip> <role> <op> <"code ms body">
+  local code ms body
+  read -r code ms body <<<"$6"
+  jq -cn --arg ts "$(now)" --arg label "$1" --arg cluster "$2" --arg node "$3" --arg role "$4" --arg op "$5" \
+    --arg code "$code" --arg ms "$ms" --arg body "$body" \
+    '{ts: $ts, label: $label, cluster: $cluster, node: $node, role: $role, op: $op,
+      code: ($code | tonumber? // 0), ms: ($ms | tonumber? // 0), body: ($body | .[0:300])}' >> "$NODE_PROBES"
+}
+
+node_probe() { # node_probe <cluster> <label> <ip>: one round on one node
+  local c=$1 label=$2 ip=$3 role res tok
+  role=$(node_role "$c" "$ip")
+  res=$(TOKEN_OVERRIDE=none node_api "$c" "$ip" POST auth/approle/login "$(approle consul-sim)")
+  node_record "$label" "$c" "$ip" "$role" approle_login "$res"
+  tok=$(jq -r '.auth.client_token // empty' <<<"${res#* * }" 2>/dev/null || true)
+  if [ -n "$tok" ]; then
+    node_record "$label" "$c" "$ip" "$role" token_renew "$(TOKEN_OVERRIDE=$tok node_api "$c" "$ip" POST auth/token/renew-self '{"increment": "1h"}')"
+    node_record "$label" "$c" "$ip" "$role" token_revoke "$(TOKEN_OVERRIDE=$tok node_api "$c" "$ip" POST auth/token/revoke-self)"
+  fi
+  node_record "$label" "$c" "$ip" "$role" leaf_sign "$(node_api "$c" "$ip" POST pki_perf/sign/leaf-nostore "{\"csr\": $(csr), \"ttl\": \"1h\"}")"
+  node_record "$label" "$c" "$ip" "$role" kv_write "$(node_api "$c" "$ip" POST "kv_perf/data/node-probe-$ip" "{\"data\": {\"label\": \"$label\"}}")"
+}
+
+dump() { # dump <cluster> <label>
+  local c=$1 label=$2 ip id d res fqdn
+  d="$RES/dumps"
+  mkdir -p "$d"
+  for ip in $(node_ips "$c"); do [ "$(node_role "$c" "$ip")" = active ] && break; ip=; done
+  if [ -z "$ip" ]; then event dump cluster "$c" label "$label" active none; return 0; fi
+  fqdn=$(cl "$c" fqdn)
+  # A hang here (code 000 after 60 s) is itself a result: the active node isn't completing requests.
+  res=$(curl -s --max-time 60 --cacert "$VAULT_CACERT" --resolve "$fqdn:8200:$ip" -H "X-Vault-Token: $(token "$c")" \
+    -w '%{http_code} %{time_total}' -o "$d/$label-$ip-goroutine.txt" "https://$fqdn:8200/v1/sys/pprof/goroutine?debug=2" || true)
+  id=$(nodes "$c" | awk -v ip="$ip" '$2 == ip {print $1}')
+  ssm_run "$(cl "$c" region)" 30 'kill -USR2 "$(pidof vault)" && echo sent' "$id" >/dev/null || true
+  event dump cluster "$c" label "$label" node "$ip" pprof_code "${res%% *}" pprof_secs "${res#* }" sigusr2 sent
+  log "dump $label: $c active $ip, pprof ${res%% *}"
+}
+
 case "${1:-}" in
+node-probes)
+  c=${2:?cluster}
+  label=${3:?label}
+  stop=${4:?stop file}
+  ips=$(node_ips "$c")
+  event node_probes_start cluster "$c" label "$label" nodes "$ips"
+  until [ -e "$stop" ]; do
+    for ip in $ips; do node_probe "$c" "$label" "$ip" & done
+    wait
+    sleep "$(to_secs "${NODE_PROBE_EVERY:-5s}")"
+  done
+  event node_probes_stop cluster "$c" label "$label"
+  ;;
+dump)
+  dump "${2:?cluster}" "${3:?label}"
+  ;;
+dumps-during)
+  c=${2:?cluster}
+  label=${3:?label}
+  stop=${4:?stop file}
+  last=
+  until [ -e "$stop" ]; do
+    st=$(repl_state "$c" performance 2>/dev/null || echo unknown)
+    if [ "$st" != "$last" ] && { [ "$st" = merkle-diff ] || [ "$st" = merkle-sync ]; }; then
+      sleep 15
+      dump "$c" "$label-$st" || true
+    fi
+    last=$st
+    sleep 2
+  done
+  ;;
+audit-errors)
+  c=${2:?cluster}
+  label=${3:?label}
+  key="results/$(basename "$RES")/audit-errors"
+  mkdir -p "$RES/audit-errors"
+  while read -r id ip; do
+    (
+      f="$label-$c-$ip.jsonl.gz"
+      # The Vault nodes have no S3 access: a presigned PUT from this load generator's role.
+      url=$(python3 -c 'import boto3,sys; print(boto3.client("s3", region_name=sys.argv[1]).generate_presigned_url("put_object", Params={"Bucket": sys.argv[2], "Key": sys.argv[3]}, ExpiresIn=3600))' \
+        "$PERF_BUCKET_REGION" "$PERF_BUCKET" "$key/$f") ||
+        { event audit_errors cluster "$c" label "$label" node "$ip" result "no presigned URL"; exit 0; }
+      out=$(ssm_run "$(cl "$c" region)" 900 "cd /var/log/vault && cat \$(ls -tr audit.log*) | grep -F '\"error\":\"' | gzip > /tmp/audit-errors.gz; \
+        echo \$(stat -c %s /tmp/audit-errors.gz) bytes; curl -sf -T /tmp/audit-errors.gz '$url' && echo uploaded; rm -f /tmp/audit-errors.gz" "$id")
+      aws s3 cp --only-show-errors --region "$PERF_BUCKET_REGION" "s3://$PERF_BUCKET/$key/$f" "$RES/audit-errors/$f" || true
+      event audit_errors cluster "$c" label "$label" node "$ip" result "$(sed -E 's/^i-[0-9a-f]+ //' <<<"$out")"
+    ) &
+  done < <(nodes "$c")
+  wait
+  ;;
 probe)
   probe "${2:?cluster}" "${3:?label}" "${4:?expect all|reads}"
   ;;

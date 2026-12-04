@@ -1,15 +1,57 @@
 // Shared k6 helpers: an open-model (arrival-rate) scenario driven by env vars,
 // plus a JSON + text summary written to $SUMMARY_FILE.
 import { textSummary } from 'https://jslib.k6.io/k6-summary/0.1.0/index.js';
+import exec from 'k6/execution';
 
 // Options shared by every script:
 //  * summaryTrendStats adds p(99) to summary.json (k6 omits it by default).
 //  * systemTags drops "url" (unique per request in consul-leaf.js) and other
 //    high-cardinality tags so Prometheus remote write doesn't explode series.
+//  * NO_CONN_REUSE=1 opens a new connection for every request (issue #29: a
+//    VU that sat idle reused a keep-alive connection and got no response
+//    until its request timed out). Off by default: it adds a TLS handshake to
+//    every request, so only the low-rate loads should use it.
 export const commonOptions = {
   summaryTrendStats: ['avg', 'min', 'med', 'max', 'p(90)', 'p(95)', 'p(99)'],
   systemTags: ['status', 'method', 'name', 'scenario', 'expected_response', 'check'],
+  noConnectionReuse: env('NO_CONN_REUSE', '0') === '1',
 };
+
+// logFailure(res, name): one line per failed (non-2xx) request, so a failure
+// says why (issues #29 and #32). k6's own "Request Failed" line loses its
+// fields under --log-format=raw. The line starts with "F " (verify.py reads
+// only the "W " lines) and is JSON:
+//   ts, vu, name, status, error, error_code, ms (total), waiting_ms,
+//   conn ("reused" when no connect or TLS handshake was needed: the request
+//   went out on a keep-alive connection), remote (the NLB address it went
+//   to), body (first 300 characters).
+// Capped at FAIL_LOG_PER_MIN (default 3) lines per VU, minute, request name,
+// status and error code, so a load that fails for hours (KV writes on pr-sec
+// during a PR cut) doesn't fill the disk. The cap is per VU: k6 VUs share no
+// state.
+const failLogged = {};
+export function logFailure(res, name) {
+  if (res.status >= 200 && res.status < 300) return;
+  const minute = Math.floor(Date.now() / 60000);
+  const key = `${minute} ${name} ${res.status} ${res.error_code || 0}`;
+  if ((failLogged[key] || 0) >= Number(env('FAIL_LOG_PER_MIN', 3))) return;
+  for (const k of Object.keys(failLogged)) if (!k.startsWith(`${minute} `)) delete failLogged[k];
+  failLogged[key] = (failLogged[key] || 0) + 1;
+  const t = res.timings || {};
+  console.warn(`F ${JSON.stringify({
+    ts: new Date().toISOString(),
+    vu: exec.vu.idInTest,
+    name,
+    status: res.status,
+    error: res.error || '',
+    error_code: res.error_code || 0,
+    ms: Math.round(t.duration || 0),
+    waiting_ms: Math.round(t.waiting || 0),
+    conn: (t.connecting || 0) === 0 && (t.tls_handshaking || 0) === 0 ? 'reused' : 'new',
+    remote: res.remote_ip ? `${res.remote_ip}:${res.remote_port}` : '',
+    body: String(res.body || '').slice(0, 300),
+  })}`);
+}
 
 // Pass criteria from the test targets (README "Targets"), overridable per run,
 // judged on the steady scenario only (the warm-up runs at a lower rate and

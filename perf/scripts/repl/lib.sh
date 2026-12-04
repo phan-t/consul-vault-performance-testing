@@ -72,6 +72,32 @@ api() {
   rm -f "$out"
 }
 
+# node_api <cluster> <node ip> <METHOD> <path> [json body] -> "<http code> <ms> <compact body>".
+# As api, but to one node directly rather than through the NLB, so the result
+# says which node answered (issue #32).
+node_api() {
+  local c=$1 ip=$2 m=$3 p=$4 body=${5:-} out code secs fqdn
+  local hdr=()
+  out=$(mktemp)
+  fqdn=$(cl "$c" fqdn)
+  [ "${TOKEN_OVERRIDE:-}" = none ] || hdr=(-H "X-Vault-Token: ${TOKEN_OVERRIDE:-$(token "$c")}")
+  code=$(curl -s -o "$out" -w '%{http_code} %{time_total}' --max-time "${API_TIMEOUT:-15}" --cacert "$VAULT_CACERT" \
+    --resolve "$fqdn:8200:$ip" -X "$m" ${hdr[@]+"${hdr[@]}"} -H 'Content-Type: application/json' \
+    ${body:+--data "$body"} "https://$fqdn:8200/v1/$p" || true)
+  read -r code secs <<<"${code:-000 0}"
+  echo "${code:-000} $(awk -v s="${secs:-0}" 'BEGIN{printf "%d", s*1000}') $(jq -c . "$out" 2>/dev/null || tr -d '\n' < "$out" | head -c 300)"
+  rm -f "$out"
+}
+
+# node_role <cluster> <node ip> -> active | perf-standby | standby | sealed | down (sys/health's code).
+node_role() {
+  local fqdn code
+  fqdn=$(cl "$1" fqdn)
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --cacert "$VAULT_CACERT" --resolve "$fqdn:8200:$2" \
+    "https://$fqdn:8200/v1/sys/health" || true)
+  case "$code" in 200) echo active ;; 473) echo perf-standby ;; 429) echo standby ;; 503) echo sealed ;; *) echo down ;; esac
+}
+
 # repl_status <cluster>: sys/replication/status (unauthenticated).
 repl_status() {
   curl -s --max-time 10 --cacert "$VAULT_CACERT" "$(cl "$1" addr)/v1/sys/replication/status" | jq -c '.data // {}'
@@ -218,6 +244,8 @@ loadgen1() {
 
 # Grafana annotations on the default dashboard (best effort).
 GRAFANA_URL=${GRAFANA_URL:-http://monitoring.$(cl primary fqdn | sed -E 's/^[^.]+\.vault\.//'):3000}
+PROM_URL=${PROM_URL:-${GRAFANA_URL%:3000}:9090}
+export PROM_URL
 grafana_pass() {
   aws secretsmanager get-secret-value --region "$PERF_BUCKET_REGION" --secret-id "$PERF_MONITORING_SECRET" \
     --query SecretString --output text 2>/dev/null | jq -r '.grafana_admin_password // empty'

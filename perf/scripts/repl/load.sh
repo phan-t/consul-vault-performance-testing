@@ -8,6 +8,9 @@
 #   load.sh start-missing    start any load that isn't running (a rerun)
 #   load.sh status
 #
+# Failed requests are logged to k6.log as "F {json}" lines (status, error,
+# body; capped per minute), see perf/k6/lib/common.js.
+#
 # On the primary (loadgen-0): signing 350/s, KV writes over DAY_KEYS keys at
 # KV_RATE (every write logged), AppRole logins and token renewals. On the PR
 # secondary (loadgen-1): signing 350/s, logins, renewals, and a few KV writes
@@ -30,6 +33,10 @@ SEC_KV_RATE=${SEC_KV_RATE:-2}
 LOGIN_RATE=${LOGIN_RATE:-2}
 RENEW_RATE=${RENEW_RATE:-5}
 LOAD_HOLD=${LOAD_HOLD:-24h}
+# LOW_RATE_NO_REUSE=1: login and renew open a new connection per request
+# (issue #29: an idle VU's keep-alive connection got no response until the
+# request timed out). Off until the cause is confirmed; see #29.
+LOW_RATE_NO_REUSE=${LOW_RATE_NO_REUSE:-0}
 
 # name:script:rate:api port
 loads() {
@@ -62,7 +69,7 @@ start_one() {
     fi
     ;;
   login | renew)
-    envs+=(-e ROLE_ID="$(jq -r .role_id "$approle")" -e SECRET_ID="$(jq -r .secret_id "$approle")")
+    envs+=(-e ROLE_ID="$(jq -r .role_id "$approle")" -e SECRET_ID="$(jq -r .secret_id "$approle")" -e NO_CONN_REUSE="$LOW_RATE_NO_REUSE")
     ;;
   esac
   [ "$rate" -gt 0 ] 2>/dev/null || { log "load: $name rate 0; not started"; return 0; }

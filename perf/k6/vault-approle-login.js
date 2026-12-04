@@ -6,7 +6,7 @@
 // Each login's token is revoked straight after, so tokens don't pile up.
 import http from 'k6/http';
 import { check } from 'k6';
-import { arrivalScenarios, commonOptions, env, summary, targetThresholds } from './lib/common.js';
+import { arrivalScenarios, commonOptions, env, logFailure, summary, targetThresholds } from './lib/common.js';
 
 const VAULT_ADDR = env('VAULT_ADDR', 'https://primary.vault.repl.internal:8200');
 const ROLE_ID = env('ROLE_ID', '');
@@ -25,13 +25,15 @@ export default function () {
     JSON.stringify({ role_id: ROLE_ID, secret_id: SECRET_ID }),
     { headers: { 'Content-Type': 'application/json' }, tags: { name: 'approle_login' }, timeout: env('REQ_TIMEOUT', '10s') },
   );
+  logFailure(res, 'approle_login');
   const ok = check(res, { 'status 200': (r) => r.status === 200 });
   if (ok) {
-    http.post(`${VAULT_ADDR}/v1/auth/token/revoke-self`, null, {
+    const rev = http.post(`${VAULT_ADDR}/v1/auth/token/revoke-self`, null, {
       headers: { 'X-Vault-Token': res.json('auth.client_token') },
       tags: { name: 'revoke_self' },
       timeout: env('REQ_TIMEOUT', '10s'),
     });
+    logFailure(rev, 'revoke_self');
   }
 }
 

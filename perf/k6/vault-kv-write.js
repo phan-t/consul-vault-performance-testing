@@ -13,7 +13,7 @@
 import http from 'k6/http';
 import { check } from 'k6';
 import exec from 'k6/execution';
-import { arrivalScenarios, commonOptions, env, summary, targetThresholds } from './lib/common.js';
+import { arrivalScenarios, commonOptions, env, logFailure, summary, targetThresholds } from './lib/common.js';
 
 const VAULT_ADDR = env('VAULT_ADDR', 'https://vault.perf.internal:8200');
 const TOKEN = env('VAULT_TOKEN', '');
@@ -23,10 +23,9 @@ const KEYS = Number(env('KEYS', 10000));
 const VALUE = 'x'.repeat(Number(env('VALUE_BYTES', 1024)));
 const PREFIX = env('KEY_PREFIX', `${env('PERF_NODE', 'lg')}`);
 const LOG_WRITES = env('LOG_WRITES', '0') === '1';
-// Log the first few failures (status and body) from a handful of VUs, so a
-// failing run says why. raft-1's 64 KiB runs failed 84% of writes, fast
+// Failures are logged (status, error and body, capped per minute) so a
+// failing run says why: raft-1's 64 KiB runs failed 84% of writes, fast
 // (p50 56 ms), and left no trace of the cause.
-let logged = 0;
 
 export const options = {
   ...commonOptions,
@@ -49,10 +48,7 @@ export default function () {
   if (ok && LOG_WRITES) {
     console.log(`W ${Date.now()} ${key} ${res.json('data.version')}`);
   }
-  if (!ok && exec.vu.idInTest <= 5 && logged < 3) {
-    logged += 1;
-    console.warn(`kv_write failed: status ${res.status} ${res.error || ''} ${String(res.body || '').slice(0, 300)}`);
-  }
+  logFailure(res, 'kv_write');
 }
 
 export function handleSummary(data) {

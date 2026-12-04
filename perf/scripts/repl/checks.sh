@@ -21,6 +21,26 @@
 #   checks.sh tokens <label>        renew the periodic load tokens and the PR
 #                                   secondary's admin token (24-hour period), so
 #                                   a PR hold past 24 h keeps its load and probes
+#
+# During a PR secondary's catch-up (issue #32: 503s during Merkle diff and sync):
+#   checks.sh node-probes <cluster> <label> <stop file>
+#       every NODE_PROBE_EVERY (5 s) until the stop file exists, on each node
+#       directly (not through the NLB), with its own loop and a 5 s timeout:
+#       its role (sys/health), then an AppRole login, renewal and revoke of
+#       that token, a leaf signing and a KV write, one line each in
+#       $RES/node-probes.jsonl with the code and time taken
+#   checks.sh dump <cluster> <label>
+#       the active node's goroutines (sys/pprof/goroutine?debug=2, 60 s limit)
+#       to $RES/dumps/, and SIGUSR2 to its Vault, which writes them to the
+#       Vault log too (in case the API call hangs). If no node answers as
+#       active: the node the probes last saw as active, else every node.
+#   checks.sh dumps-during <cluster> <label> <stop file>
+#       a dump 15 s into each Merkle diff and Merkle sync, until the stop file exists
+#   checks.sh node-logs <cluster> <label> <since epoch s>
+#       from each node, to $RES/node-logs/: the audit entries with an error
+#       (audit.log and its rotated copies, which rotate within about 30 min
+#       under load, so this runs straight after catch-up), and the Vault log
+#       since <since>, which has the SIGUSR2 dumps
 . /opt/perf/scripts/repl/lib.sh
 
 PROBES="$RES/probes.jsonl"
@@ -64,7 +84,142 @@ probe() {
   record "$label" "$c" ca_config_change "$w" "$(api "$c" POST pki_perf/intermediate/generate/internal '{"common_name": "probe", "key_type": "ec", "key_bits": 256}')"
 }
 
+NODE_PROBES="$RES/node-probes.jsonl"
+
+node_record() { # node_record <label> <cluster> <ip> <role> <op> <"code ms body">
+  local code ms body
+  read -r code ms body <<<"$6"
+  jq -cn --arg ts "$(now)" --arg label "$1" --arg cluster "$2" --arg node "$3" --arg role "$4" --arg op "$5" \
+    --arg code "$code" --arg ms "$ms" --arg body "$body" \
+    '{ts: $ts, label: $label, cluster: $cluster, node: $node, role: $role, op: $op,
+      code: ($code | tonumber? // 0), ms: ($ms | tonumber? // 0), body: ($body | .[0:300])}' >> "$NODE_PROBES"
+}
+
+node_probe() { # node_probe <cluster> <label> <ip>: one round on one node
+  local c=$1 label=$2 ip=$3 role res tok
+  role=$(node_role "$c" "$ip")
+  res=$(TOKEN_OVERRIDE=none node_api "$c" "$ip" POST auth/approle/login "$(approle consul-sim)")
+  node_record "$label" "$c" "$ip" "$role" approle_login "$res"
+  tok=$(jq -r '.auth.client_token // empty' <<<"${res#* * }" 2>/dev/null || true)
+  if [ -n "$tok" ]; then
+    node_record "$label" "$c" "$ip" "$role" token_renew "$(TOKEN_OVERRIDE=$tok node_api "$c" "$ip" POST auth/token/renew-self '{"increment": "1h"}')"
+    node_record "$label" "$c" "$ip" "$role" token_revoke "$(TOKEN_OVERRIDE=$tok node_api "$c" "$ip" POST auth/token/revoke-self)"
+  fi
+  node_record "$label" "$c" "$ip" "$role" leaf_sign "$(node_api "$c" "$ip" POST pki_perf/sign/leaf-nostore "{\"csr\": $(csr), \"ttl\": \"1h\"}")"
+  node_record "$label" "$c" "$ip" "$role" kv_write "$(node_api "$c" "$ip" POST "kv_perf/data/node-probe-$ip" "{\"data\": {\"label\": \"$label\"}}")"
+}
+
+dump() { # dump <cluster> <label>
+  local c=$1 label=$2 d ip ips="" st stamp fqdn
+  d="$RES/dumps"
+  mkdir -p "$d"
+  st=$(repl_state "$c" performance 2>/dev/null || echo unknown)
+  stamp=$(date -u +%H%M%S)
+  fqdn=$(cl "$c" fqdn)
+  for ip in $(node_ips "$c"); do [ "$(node_role "$c" "$ip")" = active ] && { ips=$ip; break; }; done
+  # sys/health can hang on a stuck active node too: then the node the probes
+  # last saw as active, and failing that, every node.
+  if [ -z "$ips" ] && [ -s "$NODE_PROBES" ]; then
+    ips=$(tail -n 1000 "$NODE_PROBES" | jq -r --arg c "$c" 'select(.cluster == $c and .role == "active") | .node' | tail -1)
+  fi
+  [ -n "$ips" ] || ips=$(node_ips "$c")
+  for ip in $ips; do
+    (
+      # A hang (code 000 after 60 s) is itself a result: the node isn't completing requests.
+      res=$(curl -s --max-time 60 --cacert "$VAULT_CACERT" --resolve "$fqdn:8200:$ip" -H "X-Vault-Token: $(token "$c")" \
+        -w '%{http_code} %{time_total}' -o "$d/$label-$stamp-$ip-goroutine.txt" "https://$fqdn:8200/v1/sys/pprof/goroutine?debug=2" || true)
+      id=$(nodes "$c" | awk -v ip="$ip" '$2 == ip {print $1}')
+      sig=$(ssm_run "$(cl "$c" region)" 30 'kill -USR2 "$(pidof vault)" && echo sent' "$id" | sed -E 's/^i-[0-9a-f]+ //' || true)
+      event dump cluster "$c" label "$label" state "$st" node "$ip" pprof_code "${res%% *}" pprof_secs "${res#* }" sigusr2 "$sig"
+      log "dump $label: $c $ip ($st), pprof ${res%% *}, SIGUSR2 $sig"
+    ) &
+  done
+  wait
+}
+
+# presign <key>: a presigned S3 PUT URL from this load generator's role (the
+# Vault nodes have no S3 access). SigV4 on the regional endpoint: a new
+# bucket answers the global endpoint with a redirect for a while.
+presign() {
+  python3 -c '
+import sys, boto3
+from botocore.config import Config
+r, b, k = sys.argv[1:4]
+s3 = boto3.client("s3", region_name=r, endpoint_url=f"https://s3.{r}.amazonaws.com", config=Config(signature_version="s3v4"))
+print(s3.generate_presigned_url("put_object", Params={"Bucket": b, "Key": k}, ExpiresIn=3600))' \
+    "$PERF_BUCKET_REGION" "$PERF_BUCKET" "$1"
+}
+
+# node_file <cluster> <id> <ip> <label> <name> <shell producing the content on the node>
+# Gzips the output on the node, PUTs it to S3, and copies it into $RES/node-logs/.
+node_file() {
+  local c=$1 id=$2 ip=$3 label=$4 name=$5 cmd=$6 key f url out ok=false
+  f="$label-$c-$ip-$name.gz"
+  key="results/$(basename "$RES")/node-logs/$f"
+  if url=$(presign "$key"); then
+    out=$(ssm_run "$(cl "$c" region)" 900 "($cmd) | gzip > /tmp/perf-$name.gz; echo \$(stat -c %s /tmp/perf-$name.gz) bytes, PUT \$(curl -s -o /dev/null -w '%{http_code}' -T /tmp/perf-$name.gz '$url'); rm -f /tmp/perf-$name.gz" "$id" |
+      sed -E 's/^i-[0-9a-f]+ //')
+    aws s3 cp --only-show-errors --region "$PERF_BUCKET_REGION" "s3://$PERF_BUCKET/$key" "$RES/node-logs/$f" && ok=true
+  else
+    out="no presigned URL (boto3 missing?)"
+  fi
+  event node_log cluster "$c" label "$label" node "$ip" file "$name" ok "$ok" result "$out"
+  $ok || log "node-logs: $f not collected: $out"
+}
+
 case "${1:-}" in
+node-probes)
+  c=${2:?cluster}
+  label=${3:?label}
+  stop=${4:?stop file}
+  # Short timeouts, and a loop per node, so a stuck node doesn't slow the others' probes.
+  export API_TIMEOUT=${NODE_PROBE_TIMEOUT:-5}
+  ips=$(node_ips "$c")
+  event node_probes_start cluster "$c" label "$label" nodes "$ips"
+  for ip in $ips; do
+    (
+      until [ -e "$stop" ]; do
+        node_probe "$c" "$label" "$ip" || true
+        sleep "$(to_secs "${NODE_PROBE_EVERY:-5s}")"
+      done
+    ) &
+  done
+  wait
+  event node_probes_stop cluster "$c" label "$label"
+  ;;
+dump)
+  dump "${2:?cluster}" "${3:?label}"
+  ;;
+dumps-during)
+  c=${2:?cluster}
+  label=${3:?label}
+  stop=${4:?stop file}
+  last=
+  until [ -e "$stop" ]; do
+    st=$(repl_state "$c" performance 2>/dev/null || echo unknown)
+    if [ "$st" != "$last" ] && { [ "$st" = merkle-diff ] || [ "$st" = merkle-sync ]; }; then
+      sleep 15
+      dump "$c" "$label-$st" || true
+    fi
+    last=$st
+    sleep 2
+  done
+  ;;
+node-logs)
+  c=${2:?cluster}
+  label=${3:?label}
+  since=${4:?since (epoch s)}
+  mkdir -p "$RES/node-logs"
+  while read -r id ip; do
+    # The audit log's entries with an error (it rotates within about 30 min
+    # under load), and the Vault log since the cut ended, which has the
+    # SIGUSR2 goroutine dumps.
+    node_file "$c" "$id" "$ip" "$label" audit-errors \
+      "cd /var/log/vault && cat \$(ls -tr audit.log*) | grep -F '\"error\":\"'" &
+    node_file "$c" "$id" "$ip" "$label" vault-journal "journalctl -u vault --no-pager --since @$since" &
+  done < <(nodes "$c")
+  wait
+  ;;
 probe)
   probe "${2:?cluster}" "${3:?label}" "${4:?expect all|reads}"
   ;;

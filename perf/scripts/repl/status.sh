@@ -37,7 +37,7 @@ guards)
   c=${2:?usage: status.sh guards <cluster> <since_ms>}
   since=${3:?usage: status.sh guards <cluster> <since_ms>}
   win=$(( ($(date +%s%3N) - since) / 1000 + 20 ))
-  prom="http://monitoring.$(cl primary fqdn | sed -E 's/^[^.]+\.vault\.//'):9090"
+  prom=$PROM_URL
   out="{}"
   for m in missing_guard guard_found buffer_over_run; do
     v=$(curl -sG --max-time 10 "$prom/api/v1/query" \

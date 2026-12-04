@@ -21,7 +21,8 @@
 # BASELINE (10m), SETTLE (5m), PROBE_EVERY (1h), CATCHUP_MAX (12h),
 # KV_RATE (50), DAY_KEYS (50000), SIGN_RATE (350), SEC_KV_RATE (2),
 # LOGIN_RATE (2), RENEW_RATE (5), LOAD_HOLD (PR_HOLD + 24h: how long k6 runs;
-# the load is stopped at verify, so it only needs to outlast the cuts).
+# the load is stopped at verify, so it only needs to outlast the cuts),
+# LOW_RATE_NO_REUSE (0: login and renew reuse connections), NODE_PROBE_EVERY (5s).
 PLAN=${2:-repl-1}
 export PLAN
 . /opt/perf/scripts/repl/lib.sh
@@ -41,8 +42,8 @@ CATCHUP_MAX=${CATCHUP_MAX:-12h}
 # the PR hold plus everything before and after it (setup to verify).
 LOAD_HOLD=${LOAD_HOLD:-$(($(to_secs "$PR_HOLD") + 86400))s}
 export LOAD_HOLD
-LOAD_VARS="KV_RATE DAY_KEYS SIGN_RATE SEC_KV_RATE LOGIN_RATE RENEW_RATE LOAD_HOLD"
-RUN_VARS="SITE_RTT_MS PR_HOLD BOTH_HOLD DR_HOLD FINAL_WAIT BASELINE SETTLE PROBE_EVERY CATCHUP_MAX MANIFEST_NEW MANIFEST_UPDATE MANIFEST_DELETE $LOAD_VARS"
+LOAD_VARS="KV_RATE DAY_KEYS SIGN_RATE SEC_KV_RATE LOGIN_RATE RENEW_RATE LOAD_HOLD LOW_RATE_NO_REUSE"
+RUN_VARS="SITE_RTT_MS PR_HOLD BOTH_HOLD DR_HOLD FINAL_WAIT BASELINE SETTLE PROBE_EVERY CATCHUP_MAX NODE_PROBE_EVERY MANIFEST_NEW MANIFEST_UPDATE MANIFEST_DELETE $LOAD_VARS"
 
 [ -f "$STATE" ] || echo '{"steps": {}}' > "$STATE"
 done_step() { jq -e --arg s "$1" '.steps[$s].status == "done"' "$STATE" >/dev/null; }
@@ -142,6 +143,26 @@ catch_up() { # catch_up <cluster> <dr|performance> <its primary> <label>
   fi
 }
 
+# pr-sec's catch-up with the diagnostics for issue #32 (503s during Merkle diff
+# and sync): probes to each node directly, the active node's goroutines 15 s
+# into each Merkle phase and once after, and each node's audit errors (before
+# they rotate away) and Vault log.
+catch_up_pr_sec() { # catch_up_pr_sec <label>
+  local stop="$STATE_DIR/diag-stop-$1" pids since
+  since=$(($(now_s) - 120))
+  rm -f "$stop"
+  "$R/checks.sh" node-probes pr-sec "$1" "$stop" &
+  pids=$!
+  "$R/checks.sh" dumps-during pr-sec "$1" "$stop" &
+  pids+=" $!"
+  catch_up pr-sec performance primary "$1"
+  sleep 60 # a minute of node probes after catch-up, to compare with
+  touch "$stop"
+  wait $pids || true
+  "$R/checks.sh" dump pr-sec "$1-after" || true
+  "$R/checks.sh" node-logs pr-sec "$1" "$since" || true
+}
+
 s_both_cut() {
   "$R/cut.sh" on both
   event cut_start link both ms "$(cat "$STATE_DIR/cut-both-ms")"
@@ -152,7 +173,7 @@ s_both_cut() {
   "$R/checks.sh" probe pr-sec both-cut-end reads
   "$R/cut.sh" off both
   event cut_end link both
-  catch_up pr-sec performance primary both &
+  catch_up_pr_sec both &
   catch_up primary-dr dr primary both &
   catch_up pr-sec-dr dr pr-sec both &
   wait
@@ -194,7 +215,7 @@ s_pr_cut() {
   "$R/checks.sh" probe pr-sec pr-cut-end reads
   "$R/cut.sh" off pr
   event cut_end link pr
-  catch_up pr-sec performance primary pr
+  catch_up_pr_sec pr
   event guards cluster primary label pr counters "$("$R/status.sh" guards primary "$(cat "$STATE_DIR/cut-pr-ms")")"
 }
 
@@ -240,7 +261,7 @@ s_finish() {
   sudo systemctl stop perf-repl-status 2>/dev/null || true
   aws s3 sync --only-show-errors --region "$PERF_BUCKET_REGION" \
     "s3://$PERF_BUCKET/results/$(basename "$RES")/load-loadgen-1/" "$RES/load-loadgen-1/" || true
-  python3 "$R/summarise.py" "$RES" > "$RES/RESULTS.md" || log "summarise failed (results are still saved)"
+  PROM_URL=$PROM_URL python3 "$R/summarise.py" "$RES" > "$RES/RESULTS.md" || log "summarise failed (results are still saved)"
   upload_results
 }
 

@@ -11,7 +11,7 @@ ${common}
 tune_os
 install_hashicorp_repo
 install_node_exporter
-apt_install openssl git tmux htop sysstat python3
+apt_install openssl git tmux htop sysstat python3 python3-boto3
 # Vault CLI only; the server is never started here.
 install_pkg vault-enterprise "${vault_version}"
 systemctl disable --now vault 2>/dev/null || true

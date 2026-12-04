@@ -10,7 +10,7 @@
 // per sign): PKI_PATH=pki_perf ROLE=leaf-store PKI_TOKEN=$VAULT_TOKEN.
 import http from 'k6/http';
 import { check } from 'k6';
-import { arrivalScenarios, commonOptions, env, summary, targetThresholds } from './lib/common.js';
+import { arrivalScenarios, commonOptions, env, logFailure, summary, targetThresholds } from './lib/common.js';
 
 const csr = open(env('CSR_FILE', '/opt/perf/results/leaf.csr'));
 const VAULT_ADDR = env('VAULT_ADDR', 'https://vault.perf.internal:8200');
@@ -39,6 +39,7 @@ export default function () {
     },
   );
 
+  logFailure(res, 'sign');
   check(res, {
     'status 200': (r) => r.status === 200,
     'has certificate': (r) => r.status === 200 && String(r.json('data.certificate')).startsWith('-----BEGIN CERTIFICATE'),

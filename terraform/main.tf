@@ -1,7 +1,7 @@
 data "aws_caller_identity" "current" {}
 
 # Base image: the latest Ubuntu 24.04 per arch, from ami_owner / ami_name_pattern
-# (Canonical's public images by default; point them at your own hardened image).
+# (the HashiCorp hardened hc-base image by default).
 data "aws_ami" "ubuntu" {
   for_each = toset(["amd64", "arm64"])
 

@@ -37,7 +37,7 @@ through **HCP Terraform (TFC)**.
 | Load generators | 2 × `r7i.4xlarge` (memory for the client agent's leaf cache) | Consul client agent, k6 `2.3.0`, vault-benchmark `0.3.0`, Vault CLI |
 | Monitoring | 1 × `m7i.xlarge` | Prometheus (EC2 service discovery) and Grafana, with a provisioned dashboard |
 | Access | SSM Session Manager | No SSH and no public IPs on the nodes. By default, no inbound traffic from outside the VPC; an optional public ALB for Grafana (and the Vault and Consul UIs) is off unless `grafana_public_zone` is set |
-| Base image | Ubuntu 24.04 | The latest Canonical image by default (`ami_owner`, `ami_name_pattern`; point them at your own hardened image), selected by `ami_arch` (`amd64` by default; instance types must match). Packages come from the HashiCorp APT repo, pinned and held |
+| Base image | Ubuntu 24.04 | The latest HashiCorp hardened base image, `hc-base-ubuntu-2404`, by default (`ami_owner`, `ami_name_pattern`), selected by `ami_arch` (`amd64` by default; instance types must match). Packages come from the HashiCorp APT repo, pinned and held |
 
 The voters are placed round-robin across the 3 AZs (2/2/1). Each node is a
 separate `aws_instance` with no ASG, so node IDs stay stable while you scale.

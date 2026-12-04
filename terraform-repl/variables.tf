@@ -62,12 +62,12 @@ variable "ami_arch" {
 
 variable "ami_owner" {
   type    = string
-  default = "099720109477"
+  default = "888995627335"
 }
 
 variable "ami_name_pattern" {
   type    = string
-  default = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-%s-server-*"
+  default = "hc-base-ubuntu-2404-%s-*"
 }
 
 variable "vault_license" {

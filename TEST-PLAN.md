@@ -103,7 +103,7 @@ See README → *Targets* for how these were sized.
 - **Consul Enterprise:** 2.0.1+ent, 5 voters.
 - **Vault Enterprise:** 2.1.1+ent, 5 voters (plus 2 non-voters in T9-V).
 - **Load and monitoring:** 2 × `r7i.4xlarge` load generators (16 vCPU, 128 GiB: see *T5 rerun*) and 1 × `m7i.xlarge` monitoring node.
-- **Base image:** all instances run Ubuntu 24.04 (`ami_owner` and `ami_name_pattern`; Canonical's public image by default).
+- **Base image:** all instances run Ubuntu 24.04 (`ami_owner` and `ami_name_pattern`; the HashiCorp hardened `hc-base-ubuntu-2404` image by default).
 - **Instance size:** Vault and Consul servers are `m7i.2xlarge`, with gp3 volumes at 6000 IOPS.
 - **Mesh PKI:**
 

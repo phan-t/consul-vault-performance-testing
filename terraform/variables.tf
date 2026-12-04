@@ -70,15 +70,15 @@ variable "ami_arch" {
 }
 
 variable "ami_owner" {
-  description = "AWS account that publishes the base image. Default: Canonical (public Ubuntu images)."
+  description = "AWS account that publishes the base image. Default: the HashiCorp ami-prod account (hardened hc-base Ubuntu 24.04)."
   type        = string
-  default     = "099720109477"
+  default     = "888995627335"
 }
 
 variable "ami_name_pattern" {
   description = "AMI name filter, with %s replaced by ami_arch (amd64 / arm64). Must be Ubuntu 24.04 (the bootstrap uses apt and systemd)."
   type        = string
-  default     = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-%s-server-*"
+  default     = "hc-base-ubuntu-2404-%s-*"
 }
 
 # ---------------------------------------------------------------------------

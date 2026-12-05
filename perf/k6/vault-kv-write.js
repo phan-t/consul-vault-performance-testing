@@ -23,7 +23,7 @@ const KEYS = Number(env('KEYS', 10000));
 const VALUE = 'x'.repeat(Number(env('VALUE_BYTES', 1024)));
 const PREFIX = env('KEY_PREFIX', `${env('PERF_NODE', 'lg')}`);
 const LOG_WRITES = env('LOG_WRITES', '0') === '1';
-// Failures are logged (status, error and body, capped per minute) so a
+// Failures are logged (status, error and body, capped per VU and hour) so a
 // failing run says why: raft-1's 64 KiB runs failed 84% of writes, fast
 // (p50 56 ms), and left no trace of the cause.
 

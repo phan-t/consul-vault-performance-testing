@@ -9,7 +9,7 @@
 #   load.sh status
 #
 # Failed requests are logged to k6.log as "F {json}" lines (status, error,
-# body; capped per minute), see perf/k6/lib/common.js.
+# body; capped per VU and hour), see perf/k6/lib/common.js.
 #
 # On the primary (loadgen-0): signing 350/s, KV writes over DAY_KEYS keys at
 # KV_RATE (every write logged), AppRole logins and token renewals. On the PR

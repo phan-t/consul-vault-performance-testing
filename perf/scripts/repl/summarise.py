@@ -502,14 +502,14 @@ def main():
         o.append("Goroutine dumps of pr-sec's active node (`dumps/`; SIGUSR2 also wrote them to the node's Vault log, in `node-logs/`). "
                  "sys/pprof code 0 after 60 s: the node didn't answer.\n")
         for d in dumps:
-            o.append(f"- {d['label']} (state {d.get('state', '?')}): node {d.get('node', 'none found')}, "
+            o.append(f"- {d['label']} (state {d.get('state', '?')}): node {d.get('vault_node', 'none found')}, "
                      f"sys/pprof {d.get('pprof_code', '?')} in {d.get('pprof_secs', '?')} s, SIGUSR2: {d.get('sigusr2') or '**not sent**'}")
         o.append("")
     bad_logs = [e for e in ev("node_log") if e.get("ok") != "true"]
     if bad_logs:
         o.append("**Node logs not collected:**\n")
         for e in bad_logs:
-            o.append(f"- {e['label']} {e['node']} {e['file']}: {e.get('result')}")
+            o.append(f"- {e['label']} {e.get('vault_node', '?')} {e['file']}: {e.get('result')}")
         o.append("")
     ae = audit_error_counts()
     if ae:

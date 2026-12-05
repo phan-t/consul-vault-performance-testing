@@ -26,11 +26,12 @@ export const commonOptions = {
 //   went out on a keep-alive connection; "dial-failed" when it never
 //   connected: k6 dial error codes 1200-1209; a reset is 1210 and up), remote (the NLB address it went
 //   to), body (first 300 characters).
-// Capped at FAIL_LOG_PER_MIN (default 3) lines per VU, minute, request name,
-// status and error code, and only from the first FAIL_LOG_VUS (default 50)
-// VUs, so a load that fails for hours (KV writes on pr-sec during a PR cut,
-// or signing at MAX_VUS) doesn't fill the disk: at most 50 x 3 lines a
-// minute per kind of failure. k6 VUs share no state, so the cap can't be global.
+// Capped at FAIL_LOG_PER_HOUR (default 6) lines per VU, hour, request name,
+// status and error code, so a load that fails for hours (KV writes on pr-sec
+// during a PR cut) doesn't fill the disk. k6 VUs share no state, so the cap
+// is per VU, and any VU can log: an arrival-rate scenario's VUs can have any
+// ID (the steady scenario's start after the warm-up's). Worst case, signing
+// at MAX_VUS (3000) failing continuously: about 15 MB an hour.
 const failLogged = {};
 function connKind(res, t) {
   const code = res.error_code || 0;
@@ -39,11 +40,10 @@ function connKind(res, t) {
 }
 export function logFailure(res, name) {
   if (res.status >= 200 && res.status < 300) return;
-  if (exec.vu.idInTest > Number(env('FAIL_LOG_VUS', 50))) return;
-  const minute = Math.floor(Date.now() / 60000);
-  const key = `${minute} ${name} ${res.status} ${res.error_code || 0}`;
-  if ((failLogged[key] || 0) >= Number(env('FAIL_LOG_PER_MIN', 3))) return;
-  for (const k of Object.keys(failLogged)) if (!k.startsWith(`${minute} `)) delete failLogged[k];
+  const hour = Math.floor(Date.now() / 3600000);
+  const key = `${hour} ${name} ${res.status} ${res.error_code || 0}`;
+  if ((failLogged[key] || 0) >= Number(env('FAIL_LOG_PER_HOUR', 6))) return;
+  for (const k of Object.keys(failLogged)) if (!k.startsWith(`${hour} `)) delete failLogged[k];
   failLogged[key] = (failLogged[key] || 0) + 1;
   const t = res.timings || {};
   console.warn(`F ${JSON.stringify({

@@ -130,7 +130,7 @@ dump() { # dump <cluster> <label>
         -w '%{http_code} %{time_total}' -o "$d/$label-$stamp-$ip-goroutine.txt" "https://$fqdn:8200/v1/sys/pprof/goroutine?debug=2" || true)
       id=$(nodes "$c" | awk -v ip="$ip" '$2 == ip {print $1}')
       sig=$(ssm_run "$(cl "$c" region)" 30 'kill -USR2 "$(pidof vault)" && echo sent' "$id" | sed -E 's/^i-[0-9a-f]+ //' || true)
-      event dump cluster "$c" label "$label" state "$st" node "$ip" pprof_code "${res%% *}" pprof_secs "${res#* }" sigusr2 "$sig"
+      event dump cluster "$c" label "$label" state "$st" vault_node "$ip" pprof_code "${res%% *}" pprof_secs "${res#* }" sigusr2 "$sig"
       log "dump $label: $c $ip ($st), pprof ${res%% *}, SIGUSR2 $sig"
     ) &
   done
@@ -163,7 +163,7 @@ node_file() {
   else
     out="no presigned URL (boto3 missing?)"
   fi
-  event node_log cluster "$c" label "$label" node "$ip" file "$name" ok "$ok" result "$out"
+  event node_log cluster "$c" label "$label" vault_node "$ip" file "$name" ok "$ok" result "$out"
   $ok || log "node-logs: $f not collected: $out"
 }
 

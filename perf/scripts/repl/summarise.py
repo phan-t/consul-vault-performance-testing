@@ -467,7 +467,7 @@ def main():
     fl = failure_lines()
     if fl:
         o.append("### Why they failed\n")
-        o.append("From the k6 logs' failure lines (capped at a few per VU, minute, request and status, so these are samples, not totals). "
+        o.append("From the k6 logs' failure lines (capped at a few per VU, hour, request, status and error, so these are samples, not totals). "
                  "Connection `reused`: the request went out on a keep-alive connection.\n")
         o.append("| Load generator | Request | Status | Error or body | Connection | Lines |")
         o.append("|---|---|---|---|---|---|")
@@ -502,14 +502,14 @@ def main():
         o.append("Goroutine dumps of pr-sec's active node (`dumps/`; SIGUSR2 also wrote them to the node's Vault log, in `node-logs/`). "
                  "sys/pprof code 0 after 60 s: the node didn't answer.\n")
         for d in dumps:
-            o.append(f"- {d['label']} (state {d.get('state', '?')}): node {d.get('node', 'none found')}, "
+            o.append(f"- {d['label']} (state {d.get('state', '?')}): node {d.get('vault_node', 'none found')}, "
                      f"sys/pprof {d.get('pprof_code', '?')} in {d.get('pprof_secs', '?')} s, SIGUSR2: {d.get('sigusr2') or '**not sent**'}")
         o.append("")
     bad_logs = [e for e in ev("node_log") if e.get("ok") != "true"]
     if bad_logs:
         o.append("**Node logs not collected:**\n")
         for e in bad_logs:
-            o.append(f"- {e['label']} {e['node']} {e['file']}: {e.get('result')}")
+            o.append(f"- {e['label']} {e.get('vault_node', '?')} {e['file']}: {e.get('result')}")
         o.append("")
     ae = audit_error_counts()
     if ae:
@@ -519,6 +519,8 @@ def main():
         for (label, path, err), n in ae.most_common(15):
             o.append(f"| {label} | {path} | `{err.replace('|', '/')}` | {n} |")
         o.append("")
+    elif glob.glob(os.path.join(RES, "node-logs", "*-audit-errors.gz")):
+        o.append("No errors in pr-sec's audit logs during any catch-up: the 503s above are rejected before Vault audits the request.\n")
 
     errs = ev("error")
     if errs:

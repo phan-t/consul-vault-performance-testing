@@ -467,7 +467,7 @@ def main():
     fl = failure_lines()
     if fl:
         o.append("### Why they failed\n")
-        o.append("From the k6 logs' failure lines (capped at a few per VU, minute, request and status, so these are samples, not totals). "
+        o.append("From the k6 logs' failure lines (capped at a few per VU, hour, request, status and error, so these are samples, not totals). "
                  "Connection `reused`: the request went out on a keep-alive connection.\n")
         o.append("| Load generator | Request | Status | Error or body | Connection | Lines |")
         o.append("|---|---|---|---|---|---|")
@@ -519,6 +519,8 @@ def main():
         for (label, path, err), n in ae.most_common(15):
             o.append(f"| {label} | {path} | `{err.replace('|', '/')}` | {n} |")
         o.append("")
+    elif glob.glob(os.path.join(RES, "node-logs", "*-audit-errors.gz")):
+        o.append("No errors in pr-sec's audit logs during any catch-up: the 503s above are rejected before Vault audits the request.\n")
 
     errs = ev("error")
     if errs:
